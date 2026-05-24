@@ -5,7 +5,6 @@ import { db } from '@/lib/db'
 
 export async function POST(request) {
     try {
-        // Get logged in user
         const { userId } = await auth()
         if (!userId) {
             return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
@@ -15,11 +14,16 @@ export async function POST(request) {
         const resumeFile = formData.get('resume')
         const jobDescription = formData.get('jobDescription')
 
-        // Convert PDF to text
         const arrayBuffer = await resumeFile.arrayBuffer()
         const buffer = new Uint8Array(arrayBuffer)
         const { text } = await extractText(buffer, { mergePages: true })
         const resumeText = text
+
+        if (!resumeText || resumeText.trim().length < 50) {
+            return NextResponse.json({
+                error: 'Could not extract text from this PDF. Please upload a text-based PDF, not a scanned image or image-based PDF.'
+            }, { status: 400 })
+        }
 
         const prompt = `
 You are an expert ATS resume reviewer.
@@ -39,7 +43,6 @@ Analyze the resume against the job description and respond with ONLY a valid JSO
 }
 `
 
-        // Groq API call
         const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
             method: 'POST',
             headers: {
@@ -48,17 +51,26 @@ Analyze the resume against the job description and respond with ONLY a valid JSO
             },
             body: JSON.stringify({
                 model: 'llama-3.3-70b-versatile',
-                messages: [{ role: 'user', content: prompt }],
-                temperature: 0.7
+                messages: [
+                    {
+                        role: 'system',
+                        content: 'You are a JSON API. You must respond with valid JSON only. No explanations, no text before or after, no markdown. Only raw JSON.'
+                    },
+                    { role: 'user', content: prompt }
+                ],
+                temperature: 0.3,
+                response_format: { type: 'json_object' }
             })
         })
 
         const groqData = await groqRes.json()
         const rawText = groqData.choices[0].message.content
-        const cleaned = rawText.replace(/```json|```/g, '').trim()
-        const result = JSON.parse(cleaned)
+        console.log('GROQ RAW:', rawText)
 
-        // Save or find user in database
+        const jsonMatch = rawText.match(/\{[\s\S]*\}/)
+        if (!jsonMatch) throw new Error('No JSON found in response')
+        const result = JSON.parse(jsonMatch[0])
+
         let user = await db.user.findUnique({
             where: { clerkId: userId }
         })
@@ -72,7 +84,6 @@ Analyze the resume against the job description and respond with ONLY a valid JSO
             })
         }
 
-        // Save analysis to database
         await db.analysis.create({
             data: {
                 userId: user.id,
